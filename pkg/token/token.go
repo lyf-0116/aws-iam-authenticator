@@ -78,6 +78,11 @@ type Identity struct {
 	// if you trust that _only_ EC2 is allowed to assume the IAM Role. If IAM
 	// users or other roles are allowed to assume the role, they can provide
 	// (nearly) arbitrary strings here.
+	// Node identities rendered with the {{EC2PrivateDNSName}} template do not
+	// rely on this field alone: the server additionally verifies that the
+	// resolved EC2 instance's instance profile carries the caller's role (see
+	// pkg/ec2provider.VerifyInstanceIdentity), so a caller-chosen instance ID
+	// cannot be used to impersonate another node.
 	SessionName string
 
 	// The AWS Access Key ID used to authenticate the request.  This can be used

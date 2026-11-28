@@ -1,0 +1,48 @@
+# Prometheus alerting rules for aws-iam-authenticator.
+#
+# Load with a PrometheusRule (when running on Kubernetes with the operator)
+# or via a rule_files entry on a standalone Prometheus. The
+# node_identity_verification_failures_total metric is emitted only when an
+# authentication carrying the {{EC2PrivateDNSName}} template is denied because
+# the caller could not be bound to the EC2 instance named in its role session
+# name. A sustained rate is a strong signal of node impersonation attempts or
+# of a broken verification path (missing IAM permissions, cross-account role
+# assumptions) that needs operator attention.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: aws-iam-authenticator
+  labels:
+    app.kubernetes.io/name: aws-iam-authenticator
+spec:
+  groups:
+    - name: aws-iam-authenticator.node-identity
+      rules:
+        - alert: AWSIAMAuthenticatorNodeIdentityMismatch
+          expr: |
+            sum(rate(aws_iam_authenticator_node_identity_verification_failures_total{reason="node_identity_mismatch"}[5m])) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "EC2 node identity mismatch denied by aws-iam-authenticator"
+            description: >-
+              A caller authenticated with an IAM role mapped to the
+              {{EC2PrivateDNSName}} template, but the EC2 instance named in
+              the role session name does not carry the caller's role in its
+              instance profile. The request was denied, which usually
+              indicates a node impersonation attempt.
+        - alert: AWSIAMAuthenticatorNodeIdentityVerificationErrors
+          expr: |
+            sum(rate(aws_iam_authenticator_node_identity_verification_failures_total{reason="node_identity_verification_error"}[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "EC2 node identity verification is failing in aws-iam-authenticator"
+            description: >-
+              Node identity verification could not complete (for example
+              ec2:DescribeInstances or iam:GetInstanceProfile failures, or
+              cross-account/cross-partition permission gaps). Node
+              authentications are being denied until the underlying AWS API
+              access is fixed.

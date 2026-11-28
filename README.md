@@ -330,6 +330,73 @@ This can be helpful for quickly attempting to associate "who performed action X 
 Please note, **this should not be considered definitive** and needs to be cross referenced via the `role id` (which remains consistent) with CloudTrail logs
 as a user could potentially change this on the client side.
 
+## Node identity verification for `{{EC2PrivateDNSName}}`
+
+Mappings that render `system:node:{{EC2PrivateDNSName}}` derive the node
+username from an EC2 instance's private DNS name. The role session name of an
+assumed role is caller-controlled, so it must not be trusted as the caller's
+instance ID on its own: any principal allowed to assume the node role could
+otherwise pick another node's instance ID as the session name and authenticate
+with that node's `system:node:` identity.
+
+Before a node identity is issued the authenticator now verifies the binding in
+two steps:
+
+1. `ec2:DescribeInstances` resolves the instance ID from the session name and
+   returns its private DNS name and attached IAM instance profile.
+2. `iam:GetInstanceProfile` resolves the roles attached to that instance
+   profile. The request is accepted only when the role the caller assumed
+   (the canonical role ARN from the STS response) is among them.
+
+An instance with no attached instance profile, or a profile that does not
+contain the caller's role, is rejected with a dedicated
+`node_identity_mismatch` metric. Failures of the verification itself (an EC2
+or IAM API error, missing permissions, empty private DNS name) are counted as
+`node_identity_verification_error` and also fail closed. Both reasons are
+exposed on `aws_iam_authenticator_node_identity_verification_failures_total`
+and alerting rules ship in `deploy/prometheus-alerts.yaml`.
+
+The credentials used by the server (or the role configured with
+`server.ec2DescribeInstancesRoleARN`) therefore need both of the following:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["ec2:DescribeInstances"],
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["iam:GetInstanceProfile"],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+Notes for existing deployments:
+
+- EC2 instances using an instance profile keep working unchanged: AWS sets the
+  role session name to the instance ID automatically and the profile contains
+  the node role, so the binding check passes.
+- Workloads that assume the node role through a self-managed `sts:AssumeRole`
+  flow are now required to run on an instance whose instance profile contains
+  that same role. Sessions that only set an instance-ID-shaped session name
+  without that binding are denied, by design.
+- For cross-account nodes the role assumed for the lookup must be trusted in
+  every account that owns the mapped instances and granted `ec2:DescribeInstances`
+  plus `iam:GetInstanceProfile` there; the caller role ARN in the STS response
+  must match an ARN returned by `iam:GetInstanceProfile` exactly.
+- IAM is a regional/global service whose endpoint stays in the caller's
+  partition. Cross-partition instance lookups still require separate
+  authenticator deployments per partition, mirroring the existing EC2 endpoint
+  constraints; the partition of the caller role ARN is compared against the
+  profile roles so a mismatched partition is rejected rather than silently
+  accepted.
+
 ## API Authorization from Outside a Cluster
 
 It is possible to make requests to the Kubernetes API from a client that is outside the cluster, be that using the
@@ -476,9 +543,15 @@ server:
   # requires the authenticator to query the EC2 API in order to discover the private
   # DNS of the EC2 instance originating the authentication request.
   # {{EC2PrivateDNSName}} is resolved by using the session name as an EC2 instance
-  # ID and calling ec2:DescribeInstances. Note that if this role is assumed directly
-  # by an IAM User (not via federation), the user can set the session name to any
-  # instance ID, resolving another instance's private DNS and impersonating that node.
+  # ID and calling ec2:DescribeInstances. The session name alone is not trusted:
+  # the authenticator additionally calls iam:GetInstanceProfile on the instance's
+  # attached IAM instance profile and only grants the node identity when one of
+  # the roles attached to that profile matches the role the caller actually
+  # assumed. A session name that merely looks like an instance ID (for example a
+  # self-assumed role whose caller picked another node's instance ID) is denied.
+  # Denials are counted in
+  # aws_iam_authenticator_node_identity_verification_failures_total; alert rules
+  # are provided in deploy/prometheus-alerts.yaml.
   # Optionally, you may specify a role that should be assumed before querying the EC2 API with the
   # key "server.ec2DescribeInstancesRoleARN" (see above).
   - rolearn: arn:aws:iam::000000000000:role/KubernetesNode

@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -436,7 +437,12 @@ func (h *handler) authenticateEndpoint(ctx context.Context, w http.ResponseWrite
 
 	username, groups, err := h.doMapping(ctx, identity)
 	if err != nil {
-		metrics.Get().Latency.WithLabelValues(metrics.Unknown).Observe(duration(start))
+		latencyResult := metrics.Unknown
+		var nodeIdentityErr ec2provider.NodeIdentityError
+		if errors.As(err, &nodeIdentityErr) {
+			latencyResult = metrics.NodeIdentityDenied
+		}
+		metrics.Get().Latency.WithLabelValues(latencyResult).Observe(duration(start))
 		log.WithError(err).Warn("access denied")
 		w.WriteHeader(http.StatusForbidden)
 		if _, err := w.Write(tokenReviewDenyJSON); err != nil {
@@ -505,7 +511,7 @@ func (h *handler) doMapping(ctx context.Context, identity *token.Identity) (stri
 			// Mapping found, try to render any templates like {{EC2PrivateDNSName}}
 			username, groups, err := h.renderTemplates(ctx, *mapping, identity)
 			if err != nil {
-				return "", nil, fmt.Errorf("mapper %s renderTemplates error: %v", m.Name(), err)
+				return "", nil, fmt.Errorf("mapper %s renderTemplates error: %w", m.Name(), err)
 			}
 			if len(m.UsernamePrefixReserveList()) > 0 && ReservedPrefixExists(username, m.UsernamePrefixReserveList()) {
 				return "", nil, fmt.Errorf("invalid username '%s' for mapper %s: username must not begin with with the following prefixes: %v", username, m.Name(), m.UsernamePrefixReserveList())
@@ -535,13 +541,13 @@ func (h *handler) renderTemplates(ctx context.Context, mapping config.IdentityMa
 	userPattern := mapping.Username
 	username, err = h.renderTemplate(ctx, userPattern, identity)
 	if err != nil {
-		return "", nil, fmt.Errorf("error rendering username template %q: %s", userPattern, err.Error())
+		return "", nil, fmt.Errorf("error rendering username template %q: %w", userPattern, err)
 	}
 
 	for _, groupPattern := range mapping.Groups {
 		group, err := h.renderTemplate(ctx, groupPattern, identity)
 		if err != nil {
-			return "", nil, fmt.Errorf("error rendering group template %q: %s", groupPattern, err.Error())
+			return "", nil, fmt.Errorf("error rendering group template %q: %w", groupPattern, err)
 		}
 		groups = append(groups, group)
 	}
@@ -553,13 +559,27 @@ func (h *handler) renderTemplate(ctx context.Context, template string, identity 
 	// Private DNS requires EC2 API call
 	if strings.Contains(template, "{{EC2PrivateDNSName}}") {
 		if !instanceIDPattern.MatchString(identity.SessionName) {
-			return "", fmt.Errorf("SessionName did not contain an instance id")
+			metrics.Get().NodeIdentityVerificationFailures.WithLabelValues(metrics.NodeIdentityMismatch).Inc()
+			return "", fmt.Errorf("SessionName %q is not a valid EC2 instance ID, refusing to resolve node identity", identity.SessionName)
 		}
-		privateDNSName, err := h.ec2Provider.GetPrivateDNSName(ctx, identity.SessionName)
+		// Do not trust the role session name as the caller's instance ID on its
+		// own. Require proof that the caller actually assumed one of the roles
+		// attached to the instance profile of the resolved instance, otherwise a
+		// self-assumed role could impersonate any node by choosing its instance
+		// ID as the session name.
+		instance, err := h.ec2Provider.VerifyInstanceIdentity(ctx, identity.SessionName, identity.CanonicalARN)
 		if err != nil {
+			var nodeIdentityErr ec2provider.NodeIdentityError
+			if errors.As(err, &nodeIdentityErr) {
+				reason := metrics.NodeIdentityVerificationError
+				if nodeIdentityErr.Mismatch {
+					reason = metrics.NodeIdentityMismatch
+				}
+				metrics.Get().NodeIdentityVerificationFailures.WithLabelValues(reason).Inc()
+			}
 			return "", err
 		}
-		template = strings.ReplaceAll(template, "{{EC2PrivateDNSName}}", privateDNSName)
+		template = strings.ReplaceAll(template, "{{EC2PrivateDNSName}}", instance.PrivateDNSName)
 	}
 
 	template = strings.ReplaceAll(template, "{{AccountID}}", identity.AccountID)

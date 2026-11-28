@@ -15,6 +15,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/prometheus/client_golang/prometheus"
@@ -52,9 +54,26 @@ func (c *mockEc2Client) DescribeInstances(_ context.Context, in *ec2.DescribeIns
 	}, nil
 }
 
+type mockIAMClient struct {
+	IAMAPI
+	instanceProfiles map[string]*iamtypes.InstanceProfile
+	err              error
+}
+
+func (c *mockIAMClient) GetInstanceProfile(_ context.Context, in *iam.GetInstanceProfileInput, _ ...func(*iam.Options)) (*iam.GetInstanceProfileOutput, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	profile, ok := c.instanceProfiles[aws.ToString(in.InstanceProfileName)]
+	if !ok {
+		return nil, &iamtypes.NoSuchEntityException{Message: aws.String("instance profile not found")}
+	}
+	return &iam.GetInstanceProfileOutput{InstanceProfile: profile}, nil
+}
+
 func newMockedEC2ProviderImpl() *ec2ProviderImpl {
-	dnsCache := &ec2PrivateDNSCache{
-		cache: make(map[string]string),
+	instanceCache := &ec2InstanceCache{
+		cache: make(map[string]EC2InstanceDetails),
 		lock:  sync.RWMutex{},
 	}
 	ec2Requests := &ec2Requests{
@@ -62,10 +81,12 @@ func newMockedEC2ProviderImpl() *ec2ProviderImpl {
 		lock: sync.RWMutex{},
 	}
 	return &ec2ProviderImpl{
-		ec2:                &mockEc2Client{},
-		privateDNSCache:    dnsCache,
-		ec2Requests:        ec2Requests,
-		instanceIDsChannel: make(chan string, maxChannelSize),
+		ec2:                    &mockEc2Client{},
+		instanceCache:          instanceCache,
+		ec2Requests:            ec2Requests,
+		instanceIDsChannel:     make(chan string, maxChannelSize),
+		instanceProfileRoleTTL: instanceProfileRoleCacheTTL,
+		instanceProfileRoles:   make(map[string]instanceProfileRolesEntry),
 	}
 
 }
@@ -75,12 +96,201 @@ func TestGetPrivateDNSName(t *testing.T) {
 	ec2Provider := newMockedEC2ProviderImpl()
 	ec2Provider.ec2 = &mockEc2Client{Reservations: prepareSingleInstanceOutput()}
 	go ec2Provider.StartEc2DescribeBatchProcessing(context.TODO())
-	dnsName, err := ec2Provider.GetPrivateDNSName(context.TODO(), "ec2-1")
+	details, err := ec2Provider.getInstanceDetails(context.TODO(), "ec2-1")
 	if err != nil {
 		t.Error("There is an error which is not expected when calling ec2 API with setting up mocks")
 	}
-	if dnsName != "ec2-dns-1" {
-		t.Errorf("want: %v, got: %v", "ec2-dns-1", dnsName)
+	if details.PrivateDNSName != "ec2-dns-1" {
+		t.Errorf("want: %v, got: %v", "ec2-dns-1", details.PrivateDNSName)
+	}
+}
+
+const (
+	testInstanceID       = "i-0c6f21bf1f24f9708"
+	testPrivateDNSName   = "ip-172-31-27-14.ec2.internal"
+	testInstanceProfile  = "arn:aws:iam::0123456789012:instance-profile/TestNodeProfile"
+	testNodeRoleARN      = "arn:aws:iam::0123456789012:role/TestNodeRole"
+	testOtherRoleARN     = "arn:aws:iam::0123456789012:role/OtherRole"
+	testOtherProfileRole = "arn:aws:iam::0123456789012:role/ProfileRole"
+)
+
+func nodeReservations(profileARN *string) []*ec2types.Reservation {
+	return []*ec2types.Reservation{
+		{
+			Instances: []ec2types.Instance{
+				{
+					InstanceId:     aws.String(testInstanceID),
+					PrivateDnsName: aws.String(testPrivateDNSName),
+					IamInstanceProfile: &ec2types.IamInstanceProfile{
+						Arn: profileARN,
+						Id:  aws.String("AIPAEXAMPLEID"),
+					},
+				},
+			},
+		},
+	}
+}
+
+func newVerifyTestProvider(t *testing.T, profileARN *string, iamClient IAMAPI) *ec2ProviderImpl {
+	t.Helper()
+	provider := newMockedEC2ProviderImpl()
+	provider.ec2 = &mockEc2Client{Reservations: nodeReservations(profileARN)}
+	provider.iam = iamClient
+	return provider
+}
+
+func TestVerifyInstanceIdentityMatchingRole(t *testing.T) {
+	metrics.InitMetrics(prometheus.NewRegistry())
+	iamClient := &mockIAMClient{
+		instanceProfiles: map[string]*iamtypes.InstanceProfile{
+			"TestNodeProfile": {
+				Arn: aws.String(testInstanceProfile),
+				Roles: []iamtypes.Role{
+					{Arn: aws.String(testNodeRoleARN)},
+				},
+			},
+		},
+	}
+	provider := newVerifyTestProvider(t, aws.String(testInstanceProfile), iamClient)
+
+	details, err := provider.VerifyInstanceIdentity(context.TODO(), testInstanceID, testNodeRoleARN)
+	if err != nil {
+		t.Fatalf("expected verification to succeed, got error: %v", err)
+	}
+	if details.PrivateDNSName != testPrivateDNSName {
+		t.Errorf("want private DNS %q, got %q", testPrivateDNSName, details.PrivateDNSName)
+	}
+	if details.InstanceProfileARN != testInstanceProfile {
+		t.Errorf("want instance profile %q, got %q", testInstanceProfile, details.InstanceProfileARN)
+	}
+}
+
+func TestVerifyInstanceIdentityRoleMismatch(t *testing.T) {
+	metrics.InitMetrics(prometheus.NewRegistry())
+	iamClient := &mockIAMClient{
+		instanceProfiles: map[string]*iamtypes.InstanceProfile{
+			"TestNodeProfile": {
+				Arn: aws.String(testInstanceProfile),
+				Roles: []iamtypes.Role{
+					{Arn: aws.String(testOtherProfileRole)},
+				},
+			},
+		},
+	}
+	provider := newVerifyTestProvider(t, aws.String(testInstanceProfile), iamClient)
+
+	_, err := provider.VerifyInstanceIdentity(context.TODO(), testInstanceID, testOtherRoleARN)
+	if err == nil {
+		t.Fatal("expected verification to fail when the caller role is not attached to the instance profile")
+	}
+	var nodeIdentityErr NodeIdentityError
+	if !errors.As(err, &nodeIdentityErr) || !nodeIdentityErr.Mismatch {
+		t.Fatalf("expected a NodeIdentityError with Mismatch=true, got %T: %v", err, err)
+	}
+}
+
+func TestVerifyInstanceIdentityWithoutInstanceProfile(t *testing.T) {
+	metrics.InitMetrics(prometheus.NewRegistry())
+	provider := newVerifyTestProvider(t, nil, &mockIAMClient{})
+
+	_, err := provider.VerifyInstanceIdentity(context.TODO(), testInstanceID, testNodeRoleARN)
+	if err == nil {
+		t.Fatal("expected verification to fail when the instance has no attached instance profile")
+	}
+	var nodeIdentityErr NodeIdentityError
+	if !errors.As(err, &nodeIdentityErr) || !nodeIdentityErr.Mismatch {
+		t.Fatalf("expected a NodeIdentityError with Mismatch=true, got %T: %v", err, err)
+	}
+}
+
+func TestVerifyInstanceIdentityIAMFailure(t *testing.T) {
+	metrics.InitMetrics(prometheus.NewRegistry())
+	iamClient := &mockIAMClient{err: errors.New("iam unavailable")}
+	provider := newVerifyTestProvider(t, aws.String(testInstanceProfile), iamClient)
+
+	_, err := provider.VerifyInstanceIdentity(context.TODO(), testInstanceID, testNodeRoleARN)
+	if err == nil {
+		t.Fatal("expected verification to fail when IAM cannot be queried")
+	}
+	var nodeIdentityErr NodeIdentityError
+	if !errors.As(err, &nodeIdentityErr) || nodeIdentityErr.Mismatch {
+		t.Fatalf("expected a NodeIdentityError with Mismatch=false, got %T: %v", err, err)
+	}
+}
+
+func TestVerifyInstanceIdentityCachesProfileRoles(t *testing.T) {
+	metrics.InitMetrics(prometheus.NewRegistry())
+	iamClient := &mockIAMClient{
+		instanceProfiles: map[string]*iamtypes.InstanceProfile{
+			"TestNodeProfile": {
+				Arn: aws.String(testInstanceProfile),
+				Roles: []iamtypes.Role{
+					{Arn: aws.String(testNodeRoleARN)},
+				},
+			},
+		},
+	}
+	provider := newVerifyTestProvider(t, aws.String(testInstanceProfile), iamClient)
+
+	if _, err := provider.VerifyInstanceIdentity(context.TODO(), testInstanceID, testNodeRoleARN); err != nil {
+		t.Fatalf("first verification failed: %v", err)
+	}
+	// The second call must reuse the cached profile roles; break the IAM client
+	// to prove no additional GetInstanceProfile call is made.
+	provider.iam = &mockIAMClient{err: errors.New("IAM should not be called again")}
+	if _, err := provider.VerifyInstanceIdentity(context.TODO(), testInstanceID, testNodeRoleARN); err != nil {
+		t.Fatalf("second verification should reuse cached profile roles, got: %v", err)
+	}
+}
+
+func TestVerifyInstanceIdentityRejectsMismatchedProfileARN(t *testing.T) {
+	metrics.InitMetrics(prometheus.NewRegistry())
+	// EC2 reports a profile in one account, but IAM resolves the same profile
+	// name to a profile in a different account (cross-account same-name case).
+	iamClient := &mockIAMClient{
+		instanceProfiles: map[string]*iamtypes.InstanceProfile{
+			"TestNodeProfile": {
+				Arn: aws.String("arn:aws:iam::999999999999:instance-profile/TestNodeProfile"),
+				Roles: []iamtypes.Role{
+					{Arn: aws.String(testNodeRoleARN)},
+				},
+			},
+		},
+	}
+	provider := newVerifyTestProvider(t, aws.String(testInstanceProfile), iamClient)
+
+	_, err := provider.VerifyInstanceIdentity(context.TODO(), testInstanceID, testNodeRoleARN)
+	if err == nil {
+		t.Fatal("expected verification to fail when the resolved profile ARN does not match EC2")
+	}
+	var nodeIdentityErr NodeIdentityError
+	if !errors.As(err, &nodeIdentityErr) || nodeIdentityErr.Mismatch {
+		t.Fatalf("expected a NodeIdentityError with Mismatch=false, got %T: %v", err, err)
+	}
+}
+
+func TestInstanceProfileNameFromARN(t *testing.T) {
+	cases := []struct {
+		name    string
+		arn     string
+		want    string
+		wantErr bool
+	}{
+		{name: "simple profile", arn: "arn:aws:iam::0123456789012:instance-profile/TestNodeProfile", want: "TestNodeProfile"},
+		{name: "path based profile", arn: "arn:aws-cn:iam::0123456789012:instance-profile/path/to/Node", want: "path/to/Node"},
+		{name: "wrong resource", arn: "arn:aws:iam::0123456789012:role/TestNodeRole", wantErr: true},
+		{name: "invalid arn", arn: "not-an-arn", wantErr: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := instanceProfileNameFromARN(c.arn)
+			if (err != nil) != c.wantErr {
+				t.Fatalf("err = %v, wantErr = %v", err, c.wantErr)
+			}
+			if got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
@@ -124,12 +334,12 @@ func TestGetPrivateDNSNameWithBatching(t *testing.T) {
 
 func getPrivateDNSName(ec2provider *ec2ProviderImpl, instanceString string, dnsString string, t *testing.T, wg *sync.WaitGroup) {
 	defer wg.Done()
-	dnsName, err := ec2provider.GetPrivateDNSName(context.TODO(), instanceString)
+	details, err := ec2provider.getInstanceDetails(context.TODO(), instanceString)
 	if err != nil {
 		t.Error("There is an error which is not expected when calling ec2 API with setting up mocks")
 	}
-	if dnsName != dnsString {
-		t.Errorf("want: %v, got: %v", dnsString, dnsName)
+	if details.PrivateDNSName != dnsString {
+		t.Errorf("want: %v, got: %v", dnsString, details.PrivateDNSName)
 	}
 }
 

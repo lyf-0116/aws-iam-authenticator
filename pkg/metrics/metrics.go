@@ -15,6 +15,19 @@ const (
 	STSThrottling = "sts_throttling"
 	Unknown       = "uknown_user"
 	Success       = "success"
+
+	// NodeIdentityMismatch is the reason label used when an EC2 node identity
+	// verification fails because the caller cannot be bound to the instance ID
+	// claimed in the STS role session name.
+	NodeIdentityMismatch = "node_identity_mismatch"
+	// NodeIdentityVerificationError is the reason label used when EC2 node
+	// identity verification could not complete because an AWS API call failed.
+	NodeIdentityVerificationError = "node_identity_verification_error"
+
+	// NodeIdentityDenied is the latency histogram result label used when an
+	// authentication is denied after a failed EC2 node identity verification
+	// (either a proven mismatch or an infrastructure error).
+	NodeIdentityDenied = "node_identity_denied"
 )
 
 var authenticatorMetrics Metrics
@@ -39,18 +52,19 @@ func Get() Metrics {
 
 // Metrics are handles to the collectors for prometheus for the various metrics we are tracking.
 type Metrics struct {
-	ConfigMapWatchFailures       prometheus.Counter
-	Latency                      *prometheus.HistogramVec
-	EC2DescribeInstanceCallCount prometheus.Counter
-	StsConnectionFailure         *prometheus.CounterVec
-	StsResponses                 *prometheus.CounterVec
-	EC2Responses                 *prometheus.CounterVec
-	EC2ConnectionFailure         *prometheus.CounterVec
-	DynamicFileFailures          prometheus.Counter
-	StsThrottling                *prometheus.CounterVec
-	E2ELatency                   *prometheus.HistogramVec
-	DynamicFileEnabled           prometheus.Gauge
-	DynamicFileOnly              prometheus.Gauge
+	ConfigMapWatchFailures           prometheus.Counter
+	Latency                          *prometheus.HistogramVec
+	EC2DescribeInstanceCallCount     prometheus.Counter
+	StsConnectionFailure             *prometheus.CounterVec
+	StsResponses                     *prometheus.CounterVec
+	EC2Responses                     *prometheus.CounterVec
+	EC2ConnectionFailure             *prometheus.CounterVec
+	DynamicFileFailures              prometheus.Counter
+	StsThrottling                    *prometheus.CounterVec
+	E2ELatency                       *prometheus.HistogramVec
+	DynamicFileEnabled               prometheus.Gauge
+	DynamicFileOnly                  prometheus.Gauge
+	NodeIdentityVerificationFailures *prometheus.CounterVec
 }
 
 func createMetrics(reg prometheus.Registerer) Metrics {
@@ -143,6 +157,14 @@ func createMetrics(reg prometheus.Registerer) Metrics {
 				Namespace: Namespace,
 				Help:      "Only dynamic file in backend mode is enabled",
 			},
+		),
+		NodeIdentityVerificationFailures: factory.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: Namespace,
+				Name:      "node_identity_verification_failures_total",
+				Help:      "Number of authentications denied because the EC2 instance resolved from the role session name could not be bound to the calling identity. The reason label distinguishes a proven mismatch from a verification infrastructure error.",
+			},
+			[]string{"reason"},
 		),
 	}
 }

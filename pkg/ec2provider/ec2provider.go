@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +16,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	smithymiddleware "github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
@@ -38,6 +42,12 @@ const (
 	// already become 100 then it will not respect this limit
 	maxWaitIntervalForBatch = 200
 
+	// instanceProfileRoleCacheTTL bounds how long the roles attached to an
+	// instance profile are cached. Role-to-profile associations change rarely,
+	// so this keeps IAM GetInstanceProfile traffic low while still converging
+	// after an instance profile is reconfigured.
+	instanceProfileRoleCacheTTL = 10 * time.Minute
+
 	// Headers for STS request for source ARN
 	headerSourceArn = "x-amz-source-arn"
 	// Headers for STS request for source account
@@ -49,14 +59,48 @@ type EC2API interface {
 	DescribeInstances(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error)
 }
 
+// IAMAPI defines the interface for the IAM client operations used to resolve
+// the roles attached to an EC2 instance profile.
+type IAMAPI interface {
+	GetInstanceProfile(ctx context.Context, params *iam.GetInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.GetInstanceProfileOutput, error)
+}
+
+// EC2InstanceDetails holds the EC2 attributes of an instance that are relevant
+// for node identity verification.
+type EC2InstanceDetails struct {
+	// InstanceID is the EC2 instance ID (e.g. "i-0123456789abcdef0").
+	InstanceID string
+	// PrivateDNSName is the private DNS name of the instance.
+	PrivateDNSName string
+	// InstanceProfileARN is the ARN of the IAM instance profile attached to the
+	// instance, or empty when the instance has no attached instance profile.
+	InstanceProfileARN string
+}
+
+// NodeIdentityError indicates that an EC2 node identity could not be verified.
+// Mismatch is true when the caller was proven not to originate from the claimed
+// instance, and false when the verification could not complete due to an
+// infrastructure error (for example a failed AWS API call).
+type NodeIdentityError struct {
+	Mismatch bool
+	Message  string
+}
+
+func (e NodeIdentityError) Error() string {
+	return e.Message
+}
+
 // EC2Provider looks up EC2 instance details by instance ID.
 type EC2Provider interface {
-	GetPrivateDNSName(ctx context.Context, id string) (string, error)
+	// VerifyInstanceIdentity resolves the EC2 instance identified by id and
+	// verifies that the caller assumed one of the IAM roles attached to the
+	// instance's instance profile. It returns the verified instance details.
+	VerifyInstanceIdentity(ctx context.Context, id, callerRoleARN string) (*EC2InstanceDetails, error)
 	StartEc2DescribeBatchProcessing(ctx context.Context)
 }
 
-type ec2PrivateDNSCache struct {
-	cache map[string]string
+type ec2InstanceCache struct {
+	cache map[string]EC2InstanceDetails
 	lock  sync.RWMutex
 }
 
@@ -67,10 +111,21 @@ type ec2Requests struct {
 
 type ec2ProviderImpl struct {
 	ec2                EC2API
-	privateDNSCache    *ec2PrivateDNSCache
+	iam                IAMAPI
+	instanceCache      *ec2InstanceCache
 	ec2Requests        *ec2Requests
 	instanceIDsChannel chan string
 	region             string
+	// instanceProfileRoleTTL is how long the roles resolved for an instance
+	// profile are reused before re-querying IAM.
+	instanceProfileRoleTTL time.Duration
+	instanceProfileRoles   map[string]instanceProfileRolesEntry
+	instanceProfileLock    sync.RWMutex
+}
+
+type instanceProfileRolesEntry struct {
+	roleARNs []string
+	expires  time.Time
 }
 
 func ec2ErrorResponseCode(err error) string {
@@ -92,24 +147,28 @@ func ec2SuccessResponseCode(metadata smithymiddleware.Metadata) string {
 
 // New creates and starts a new EC2Provider that resolves instance IDs to private DNS names.
 func New(ctx context.Context, roleARN, sourceARN, region string, qps int, burst int) EC2Provider {
-	dnsCache := &ec2PrivateDNSCache{
-		cache: make(map[string]string),
+	instanceCache := &ec2InstanceCache{
+		cache: make(map[string]EC2InstanceDetails),
 		lock:  sync.RWMutex{},
 	}
 	ec2Requests := &ec2Requests{
 		set:  make(map[string]bool),
 		lock: sync.RWMutex{},
 	}
+	cfg := newAWSConfig(ctx, roleARN, sourceARN, region, qps, burst)
 	return &ec2ProviderImpl{
-		ec2:                newEC2Client(ctx, roleARN, sourceARN, region, qps, burst),
-		privateDNSCache:    dnsCache,
-		ec2Requests:        ec2Requests,
-		instanceIDsChannel: make(chan string, maxChannelSize),
-		region:             region,
+		ec2:                    ec2.NewFromConfig(cfg),
+		iam:                    iam.NewFromConfig(cfg),
+		instanceCache:          instanceCache,
+		ec2Requests:            ec2Requests,
+		instanceIDsChannel:     make(chan string, maxChannelSize),
+		region:                 region,
+		instanceProfileRoleTTL: instanceProfileRoleCacheTTL,
+		instanceProfileRoles:   make(map[string]instanceProfileRolesEntry),
 	}
 }
 
-func newEC2Client(ctx context.Context, roleARN, sourceARN, region string, qps int, burst int) EC2API {
+func newAWSConfig(ctx context.Context, roleARN, sourceARN, region string, qps int, burst int) aws.Config {
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
 		logrus.Fatalf("Failed to load AWS config: %v", err)
@@ -143,13 +202,13 @@ func newEC2Client(ctx context.Context, roleARN, sourceARN, region string, qps in
 		cfg.Credentials = aws.NewCredentialsCache(ap)
 	}
 
-	return ec2.NewFromConfig(cfg)
+	return cfg
 }
 
-func (p *ec2ProviderImpl) setPrivateDNSNameCache(id string, privateDNSName string) {
-	p.privateDNSCache.lock.Lock()
-	defer p.privateDNSCache.lock.Unlock()
-	p.privateDNSCache.cache[id] = privateDNSName
+func (p *ec2ProviderImpl) setInstanceCache(details EC2InstanceDetails) {
+	p.instanceCache.lock.Lock()
+	defer p.instanceCache.lock.Unlock()
+	p.instanceCache.cache[details.InstanceID] = details
 }
 
 func (p *ec2ProviderImpl) setRequestInFlightForInstanceID(id string) {
@@ -178,22 +237,23 @@ func (p *ec2ProviderImpl) getRequestInFlightSize() int {
 	return length
 }
 
-// GetPrivateDNS looks up the private DNS from the EC2 API
-func (p *ec2ProviderImpl) getPrivateDNSNameCache(id string) (string, error) {
-	p.privateDNSCache.lock.RLock()
-	defer p.privateDNSCache.lock.RUnlock()
-	name, ok := p.privateDNSCache.cache[id]
+// getInstanceCache looks up the cached details for an instance.
+func (p *ec2ProviderImpl) getInstanceCache(id string) (EC2InstanceDetails, error) {
+	p.instanceCache.lock.RLock()
+	defer p.instanceCache.lock.RUnlock()
+	details, ok := p.instanceCache.cache[id]
 	if ok {
-		return name, nil
+		return details, nil
 	}
-	return "", errors.New("instance id not found")
+	return EC2InstanceDetails{}, errors.New("instance id not found")
 }
 
-// Only calls API if its not in the cache
-func (p *ec2ProviderImpl) GetPrivateDNSName(ctx context.Context, id string) (string, error) {
-	privateDNSName, err := p.getPrivateDNSNameCache(id)
+// getInstanceDetails resolves the EC2 instance details, using the cache and the
+// batched DescribeInstances queue when the instance is not cached.
+func (p *ec2ProviderImpl) getInstanceDetails(ctx context.Context, id string) (EC2InstanceDetails, error) {
+	details, err := p.getInstanceCache(id)
 	if err == nil {
-		return privateDNSName, nil
+		return details, nil
 	}
 	logrus.Debugf("Missed the cache for the InstanceId = %s Verifying if its already in requestQueue ", id)
 	// check if the request for instanceID already in queue.
@@ -201,12 +261,12 @@ func (p *ec2ProviderImpl) GetPrivateDNSName(ctx context.Context, id string) (str
 		logrus.Debugf("Found the InstanceId:= %s request In Queue waiting in 5 seconds loop ", id)
 		for i := 0; i < totalIterationForWaitInterval; i++ {
 			time.Sleep(defaultWaitInterval)
-			privateDNSName, err := p.getPrivateDNSNameCache(id)
+			details, err := p.getInstanceCache(id)
 			if err == nil {
-				return privateDNSName, nil
+				return details, nil
 			}
 		}
-		return "", fmt.Errorf("failed to find node %s in PrivateDNSNameCache returning from loop", id)
+		return EC2InstanceDetails{}, fmt.Errorf("failed to find node %s in instance cache returning from loop", id)
 	}
 	logrus.Debugf("Missed the requestQueue cache for the InstanceId = %s", id)
 	p.setRequestInFlightForInstanceID(id)
@@ -216,7 +276,7 @@ func (p *ec2ProviderImpl) GetPrivateDNSName(ctx context.Context, id string) (str
 	if requestQueueLength > maxAllowedInflightRequest {
 		logrus.Debugf("Writing to buffered channel for instance Id %s ", id)
 		p.instanceIDsChannel <- id
-		return p.GetPrivateDNSName(ctx, id)
+		return p.getInstanceDetails(ctx, id)
 	}
 
 	logrus.Infof("Calling ec2:DescribeInstances for the InstanceId = %s ", id)
@@ -232,23 +292,137 @@ func (p *ec2ProviderImpl) GetPrivateDNSName(ctx context.Context, id string) (str
 			metrics.Get().EC2ConnectionFailure.WithLabelValues(p.region).Inc()
 		}
 		p.unsetRequestInFlightForInstanceID(id)
-		return "", fmt.Errorf("failed querying private DNS from EC2 API for node %s: %s ", id, err.Error())
+		return EC2InstanceDetails{}, fmt.Errorf("failed querying instance details from EC2 API for node %s: %s ", id, err.Error())
 	}
 	metrics.Get().EC2Responses.WithLabelValues(ec2SuccessResponseCode(output.ResultMetadata), p.region).Inc()
-	for _, reservation := range output.Reservations {
-		for _, instance := range reservation.Instances {
-			if aws.ToString(instance.InstanceId) == id {
-				privateDNSName = aws.ToString(instance.PrivateDnsName)
-				p.setPrivateDNSNameCache(id, privateDNSName)
-				p.unsetRequestInFlightForInstanceID(id)
-			}
-		}
+	details, err = instanceDetailsFromOutput(output, id)
+	if err != nil {
+		p.unsetRequestInFlightForInstanceID(id)
+		return EC2InstanceDetails{}, err
+	}
+	p.setInstanceCache(details)
+	p.unsetRequestInFlightForInstanceID(id)
+	return details, nil
+}
+
+// VerifyInstanceIdentity resolves the EC2 instance identified by id and proves
+// that the caller assumed one of the roles attached to the instance's IAM
+// instance profile. A session name that merely looks like an instance ID is no
+// longer trusted on its own: the resolved instance must carry the same role
+// that the caller authenticated with.
+func (p *ec2ProviderImpl) VerifyInstanceIdentity(ctx context.Context, id, callerRoleARN string) (*EC2InstanceDetails, error) {
+	details, err := p.getInstanceDetails(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if details.InstanceProfileARN == "" {
+		return nil, NodeIdentityError{Mismatch: true, Message: fmt.Sprintf("instance %s has no attached IAM instance profile, cannot bind caller role %s to it", id, callerRoleARN)}
 	}
 
-	if privateDNSName == "" {
-		return "", fmt.Errorf("failed to find node %s ", id)
+	roleARNs, err := p.getRolesForInstanceProfile(ctx, details.InstanceProfileARN)
+	if err != nil {
+		return nil, NodeIdentityError{Mismatch: false, Message: fmt.Sprintf("failed to resolve roles of instance profile %s attached to instance %s: %v", details.InstanceProfileARN, id, err)}
 	}
-	return privateDNSName, nil
+	if !slices.Contains(roleARNs, callerRoleARN) {
+		return nil, NodeIdentityError{Mismatch: true, Message: fmt.Sprintf("caller role %s is not attached to the instance profile %s of instance %s; the role session name %s cannot be trusted as the caller's instance ID", callerRoleARN, details.InstanceProfileARN, id, id)}
+	}
+	if details.PrivateDNSName == "" {
+		return nil, NodeIdentityError{Mismatch: false, Message: fmt.Sprintf("verified instance %s has an empty private DNS name", id)}
+	}
+	return &details, nil
+}
+
+// instanceDetailsFromOutput extracts the details of the instance with the given
+// ID from a DescribeInstances response.
+func instanceDetailsFromOutput(output *ec2.DescribeInstancesOutput, id string) (EC2InstanceDetails, error) {
+	for _, reservation := range output.Reservations {
+		for _, instance := range reservation.Instances {
+			if aws.ToString(instance.InstanceId) != id {
+				continue
+			}
+			details := EC2InstanceDetails{
+				InstanceID:     aws.ToString(instance.InstanceId),
+				PrivateDNSName: aws.ToString(instance.PrivateDnsName),
+			}
+			if instance.IamInstanceProfile != nil {
+				details.InstanceProfileARN = aws.ToString(instance.IamInstanceProfile.Arn)
+			}
+			return details, nil
+		}
+	}
+	return EC2InstanceDetails{}, fmt.Errorf("failed to find node %s ", id)
+}
+
+// getRolesForInstanceProfile returns the ARNs of the IAM roles attached to the
+// given instance profile, caching the result for instanceProfileRoleTTL.
+func (p *ec2ProviderImpl) getRolesForInstanceProfile(ctx context.Context, profileARN string) ([]string, error) {
+	p.instanceProfileLock.RLock()
+	entry, ok := p.instanceProfileRoles[profileARN]
+	p.instanceProfileLock.RUnlock()
+	if ok && time.Now().Before(entry.expires) {
+		return entry.roleARNs, nil
+	}
+
+	profileName, err := instanceProfileNameFromARN(profileARN)
+	if err != nil {
+		return nil, err
+	}
+	output, err := p.iam.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{
+		InstanceProfileName: aws.String(profileName),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("iam:GetInstanceProfile for %s failed: %w", profileARN, err)
+	}
+	if output.InstanceProfile == nil {
+		return nil, fmt.Errorf("iam:GetInstanceProfile for %s returned an empty instance profile", profileARN)
+	}
+	// IAM is a global service and GetInstanceProfile takes only the profile
+	// name. In a cross-account setup the lookup can resolve a same-named
+	// profile in another account, so require the returned ARN to be exactly
+	// the one EC2 reported on the instance.
+	if aws.ToString(output.InstanceProfile.Arn) != profileARN {
+		return nil, fmt.Errorf("iam:GetInstanceProfile resolved ARN %q which does not match the instance profile %q attached to the instance", aws.ToString(output.InstanceProfile.Arn), profileARN)
+	}
+
+	roleARNs := roleARNsFromInstanceProfile(output.InstanceProfile.Roles)
+	if len(roleARNs) == 0 {
+		return nil, fmt.Errorf("instance profile %s has no attached roles", profileARN)
+	}
+	p.instanceProfileLock.Lock()
+	p.instanceProfileRoles[profileARN] = instanceProfileRolesEntry{
+		roleARNs: roleARNs,
+		expires:  time.Now().Add(p.instanceProfileRoleTTL),
+	}
+	p.instanceProfileLock.Unlock()
+	return roleARNs, nil
+}
+
+func roleARNsFromInstanceProfile(roles []iamtypes.Role) []string {
+	roleARNs := make([]string, 0, len(roles))
+	for _, role := range roles {
+		if arn := aws.ToString(role.Arn); arn != "" {
+			roleARNs = append(roleARNs, arn)
+		}
+	}
+	return roleARNs
+}
+
+// instanceProfileNameFromARN extracts the instance profile name from an ARN
+// shaped like arn:partition:iam::account:instance-profile/name-with-path.
+func instanceProfileNameFromARN(profileARN string) (string, error) {
+	parsed, err := arn.Parse(profileARN)
+	if err != nil {
+		return "", fmt.Errorf("invalid instance profile ARN %q: %w", profileARN, err)
+	}
+	const resourcePrefix = "instance-profile/"
+	if !strings.HasPrefix(parsed.Resource, resourcePrefix) {
+		return "", fmt.Errorf("invalid instance profile ARN %q: unexpected resource %q", profileARN, parsed.Resource)
+	}
+	name := strings.TrimPrefix(parsed.Resource, resourcePrefix)
+	if name == "" {
+		return "", fmt.Errorf("invalid instance profile ARN %q: empty profile name", profileARN)
+	}
+	return name, nil
 }
 
 func (p *ec2ProviderImpl) StartEc2DescribeBatchProcessing(ctx context.Context) {
@@ -306,12 +480,17 @@ func (p *ec2ProviderImpl) getPrivateDNSAndPublishToCache(ctx context.Context, in
 		} else {
 			logrus.Debugf("Successfully got the batch result , output.NextToken is nil ")
 		}
-		// Adding the result to privateDNSChache as well as removing from the requestQueueMap.
+		// Adding the result to the instance cache as well as removing from the requestQueueMap.
 		for _, reservation := range output.Reservations {
 			for _, instance := range reservation.Instances {
-				id := aws.ToString(instance.InstanceId)
-				privateDNSName := aws.ToString(instance.PrivateDnsName)
-				p.setPrivateDNSNameCache(id, privateDNSName)
+				details := EC2InstanceDetails{
+					InstanceID:     aws.ToString(instance.InstanceId),
+					PrivateDNSName: aws.ToString(instance.PrivateDnsName),
+				}
+				if instance.IamInstanceProfile != nil {
+					details.InstanceProfileARN = aws.ToString(instance.IamInstanceProfile.Arn)
+				}
+				p.setInstanceCache(details)
 			}
 		}
 	}

@@ -18,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/aws-iam-authenticator/pkg/config"
+	"sigs.k8s.io/aws-iam-authenticator/pkg/ec2provider"
 	"sigs.k8s.io/aws-iam-authenticator/pkg/mapper"
 	"sigs.k8s.io/aws-iam-authenticator/pkg/mapper/crd"
 	iamauthenticatorv1alpha1 "sigs.k8s.io/aws-iam-authenticator/pkg/mapper/crd/apis/iamauthenticator/v1alpha1"
@@ -68,23 +69,27 @@ func tokenReview(username, uid string, groups []string, extrasMap map[string]aut
 }
 
 type testEC2Provider struct {
-	name  string
-	qps   int
-	burst int
+	name      string
+	qps       int
+	burst     int
+	verifyErr error
 }
 
-func (p *testEC2Provider) GetPrivateDNSName(_ context.Context, _ string) (string, error) {
-	return p.name, nil
+func (p *testEC2Provider) VerifyInstanceIdentity(_ context.Context, id, _ string) (*ec2provider.EC2InstanceDetails, error) {
+	if p.verifyErr != nil {
+		return nil, p.verifyErr
+	}
+	return &ec2provider.EC2InstanceDetails{
+		InstanceID:         id,
+		PrivateDNSName:     p.name,
+		InstanceProfileARN: "arn:aws:iam::0123456789012:instance-profile/TestNodeProfile",
+	}, nil
 }
 
 func (p *testEC2Provider) StartEc2DescribeBatchProcessing(_ context.Context) {}
 
 func newTestEC2Provider(name string, qps int, burst int) *testEC2Provider {
-	return &testEC2Provider{
-		name:  name,
-		qps:   qps,
-		burst: burst,
-	}
+	return &testEC2Provider{name: name, qps: qps, burst: burst}
 }
 
 func newIAMIdentityMapping(arn, canonicalARN, username string, groups []string) *iamauthenticatorv1alpha1.IAMIdentityMapping {
@@ -119,7 +124,7 @@ func createIndexer() cache.Indexer {
 // Count of expected metrics
 type validateOpts struct {
 	// The expected number of latency entries for each label.
-	malformed, invalidToken, unknownUser, success, stsError, stsThrottling uint64
+	malformed, invalidToken, unknownUser, success, stsError, stsThrottling, nodeIdentityDenied uint64
 }
 
 func checkHistogramSampleCount(t *testing.T, name string, actual, expected uint64) {
@@ -137,7 +142,7 @@ func validateMetrics(t *testing.T, opts validateOpts) {
 	}
 	for _, m := range metricFamilies {
 		if strings.HasPrefix(m.GetName(), "aws_iam_authenticator_authenticate_latency_seconds") {
-			var actualSuccess, actualMalformed, actualInvalid, actualUnknown, actualSTSError, actualSTSThrottling uint64
+			var actualSuccess, actualMalformed, actualInvalid, actualUnknown, actualSTSError, actualSTSThrottling, actualNodeIdentityDenied uint64
 			for _, metric := range m.GetMetric() {
 				if len(metric.Label) != 1 {
 					t.Fatalf("Expected 1 label for metric.  Got %+v", metric.Label)
@@ -159,6 +164,8 @@ func validateMetrics(t *testing.T, opts validateOpts) {
 					actualSTSError = metric.GetHistogram().GetSampleCount()
 				case metrics.STSThrottling:
 					actualSTSThrottling = metric.GetHistogram().GetSampleCount()
+				case metrics.NodeIdentityDenied:
+					actualNodeIdentityDenied = metric.GetHistogram().GetSampleCount()
 				default:
 					t.Errorf("Unknown result for latency label: %s", *label.Value)
 
@@ -170,6 +177,7 @@ func validateMetrics(t *testing.T, opts validateOpts) {
 			checkHistogramSampleCount(t, metrics.Unknown, actualUnknown, opts.unknownUser)
 			checkHistogramSampleCount(t, metrics.STSError, actualSTSError, opts.stsError)
 			checkHistogramSampleCount(t, metrics.STSThrottling, actualSTSThrottling, opts.stsThrottling)
+			checkHistogramSampleCount(t, metrics.NodeIdentityDenied, actualNodeIdentityDenied, opts.nodeIdentityDenied)
 		}
 	}
 }
@@ -1022,22 +1030,105 @@ func TestAuthenticateVerifierNodeMappingCRD(t *testing.T) {
 
 }
 
+func TestAuthenticateNodeIdentityMismatchDenied(t *testing.T) {
+	resp := httptest.NewRecorder()
+
+	data, err := json.Marshal(authenticationv1beta1.TokenReview{
+		Spec: authenticationv1beta1.TokenReviewSpec{
+			Token: "token",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Could not marshal input data: %v", err)
+	}
+	req := httptest.NewRequest("POST", "http://k8s.io/authenticate", bytes.NewReader(data))
+
+	// The caller assumed the node role itself and chose another instance's ID
+	// as the role session name. EC2 resolves that instance, but its instance
+	// profile does not carry the caller's role, so the request must be denied.
+	h := setup(&testVerifier{err: nil, identity: &token.Identity{
+		ARN:          "arn:aws:iam::0123456789012:assumed-role/TestNodeRole/i-0123456789abcdef0",
+		CanonicalARN: "arn:aws:iam::0123456789012:role/TestNodeRole",
+		AccountID:    "0123456789012",
+		UserID:       "TestNodeRole",
+		SessionName:  "i-0123456789abcdef0",
+	}})
+	// Rebind the global metrics to the default registerer so both the
+	// dedicated rejection counter and the latency histogram can be gathered.
+	metrics.InitMetrics(prometheus.DefaultRegisterer)
+	h.ec2Provider = &testEC2Provider{
+		name:      "ip-10-0-0-1",
+		verifyErr: ec2provider.NodeIdentityError{Mismatch: true, Message: "caller role is not attached to the instance profile"},
+	}
+	h.backendMapper = BackendMapper{
+		mappers: []mapper.Mapper{file.NewFileMapperWithMaps(map[string]config.RoleMapping{
+			"arn:aws:iam::0123456789012:role/testnoderole": {
+				RoleARN:  "arn:aws:iam::0123456789012:role/TestNodeRole",
+				Username: "system:node:{{EC2PrivateDNSName}}",
+				Groups:   []string{"system:nodes"},
+			},
+		}, nil, nil)},
+		mapperStopCh: make(chan struct{}),
+	}
+
+	h.authenticateEndpoint(context.TODO(), resp, req)
+	if resp.Code != http.StatusForbidden {
+		t.Fatalf("Expected status code %d for a node identity mismatch, was %d", http.StatusForbidden, resp.Code)
+	}
+
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("could not gather metrics: %v", err)
+	}
+	var mismatchCount float64
+	for _, mf := range mfs {
+		if mf.GetName() != "aws_iam_authenticator_node_identity_verification_failures_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if m.Label[0].GetName() == "reason" && m.Label[0].GetValue() == metrics.NodeIdentityMismatch {
+				mismatchCount += m.GetCounter().GetValue()
+			}
+		}
+	}
+	if mismatchCount == 0 {
+		t.Errorf("expected the node identity mismatch counter to be incremented, got %v", mismatchCount)
+	}
+	validateMetrics(t, validateOpts{nodeIdentityDenied: 1})
+}
+
 func TestRenderTemplate(t *testing.T) {
 	h := &handler{}
-	h.ec2Provider = newTestEC2Provider("ip-172-31-27-14", 15, 5)
 	cases := []struct {
-		template string
-		want     string
-		identity token.Identity
-		err      bool
+		template  string
+		want      string
+		identity  token.Identity
+		err       bool
+		verifyErr error
 	}{
 		{
 			template: "a-{{EC2PrivateDNSName}}-b",
 			want:     "a-ip-172-31-27-14-b",
 			identity: token.Identity{
+				SessionName: "i-0c6f21bf1f24f9708",
+			},
+		},
+		{
+			template: "a-{{EC2PrivateDNSName}}-b",
+			identity: token.Identity{
+				// looks like an instance ID prefix but fails the length pattern
 				SessionName: "i-aaaaa",
 			},
 			err: true,
+		},
+		{
+			template: "a-{{EC2PrivateDNSName}}-b",
+			identity: token.Identity{
+				// well-formed instance ID, but the caller cannot be bound to it
+				SessionName: "i-0123456789abcdef0",
+			},
+			err:       true,
+			verifyErr: ec2provider.NodeIdentityError{Mismatch: true, Message: "role not attached to instance profile"},
 		},
 		{
 			template: "a-{{AccountID}}-b",
@@ -1085,6 +1176,7 @@ func TestRenderTemplate(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.template, func(t *testing.T) {
+			h.ec2Provider = &testEC2Provider{name: "ip-172-31-27-14", verifyErr: c.verifyErr}
 			got, err := h.renderTemplate(context.TODO(), c.template, &c.identity)
 			if err != nil {
 				if c.err {
