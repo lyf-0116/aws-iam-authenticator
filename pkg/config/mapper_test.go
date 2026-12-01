@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -115,6 +117,74 @@ func TestRoleARNMapping(t *testing.T) {
 	err = invalidRoleMapping.Validate()
 	if err == nil {
 		t.Errorf("Invalid RoleMapping %v did not raise error when validated", invalidRoleMapping)
+	}
+}
+
+func TestSelectRoleMappingMostSpecific(t *testing.T) {
+	broad := RoleMapping{
+		SSO: &SSOARNMatcher{
+			PermissionSetName: "PowerUser",
+			AccountID:         "012345678912",
+		},
+		Username: "power-user",
+	}
+	narrow := RoleMapping{
+		SSO: &SSOARNMatcher{
+			PermissionSetName: "PowerUser_ReadOnly",
+			AccountID:         "012345678912",
+		},
+		Username: "power-user-read-only",
+	}
+	mappings := map[string]RoleMapping{
+		broad.Key():  broad,
+		narrow.Key(): narrow,
+	}
+
+	subject := "arn:aws:iam::012345678912:role/awsreservedsso_poweruser_readonly_abcdefg"
+	actual, found, err := SelectRoleMapping(subject, mappings)
+	if err != nil {
+		t.Fatalf("SelectRoleMapping() returned unexpected error: %v", err)
+	}
+	if !found {
+		t.Fatal("SelectRoleMapping() did not find a match")
+	}
+	if !reflect.DeepEqual(actual, narrow) {
+		t.Errorf("SelectRoleMapping() = %+v, want %+v", actual, narrow)
+	}
+
+	subject = "arn:aws:iam::012345678912:role/awsreservedsso_poweruser_abcdefg"
+	actual, found, err = SelectRoleMapping(subject, mappings)
+	if err != nil {
+		t.Fatalf("SelectRoleMapping() returned unexpected error: %v", err)
+	}
+	if !found {
+		t.Fatal("SelectRoleMapping() did not find a match")
+	}
+	if !reflect.DeepEqual(actual, broad) {
+		t.Errorf("SelectRoleMapping() = %+v, want %+v", actual, broad)
+	}
+}
+
+func TestSelectRoleMappingAmbiguous(t *testing.T) {
+	first := RoleMapping{
+		RoleARN:  "arn:aws:iam::012345678912:role/example",
+		Username: "first",
+	}
+	second := RoleMapping{
+		RoleARN:  "arn:aws:iam::012345678912:role/example",
+		Username: "second",
+	}
+	mappings := map[string]RoleMapping{
+		"first":  first,
+		"second": second,
+	}
+
+	_, found, err := SelectRoleMapping(strings.ToLower(first.RoleARN), mappings)
+	if found {
+		t.Error("SelectRoleMapping() found a mapping for an ambiguous subject")
+	}
+	if !errors.Is(err, ErrAmbiguousRoleMapping) {
+		t.Errorf("SelectRoleMapping() error = %v, want %v", err, ErrAmbiguousRoleMapping)
 	}
 }
 

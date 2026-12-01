@@ -84,7 +84,9 @@ func (ms *MapStore) startLoadConfigMap(stopCh <-chan struct{}) {
 						userMappings := make([]config.UserMapping, 0)
 						roleMappings := make([]config.RoleMapping, 0)
 						awsAccounts := make([]string, 0)
-						ms.saveMap(userMappings, roleMappings, awsAccounts)
+						if err := ms.saveMap(userMappings, roleMappings, awsAccounts); err != nil {
+							logrus.Errorf("Failed to reset configmap: %v", err)
+						}
 					case watch.Added, watch.Modified:
 						switch cm := r.Object.(type) {
 						case *core_v1.ConfigMap:
@@ -96,7 +98,9 @@ func (ms *MapStore) startLoadConfigMap(stopCh <-chan struct{}) {
 							if err != nil {
 								logrus.Errorf("There was an error parsing the config maps.  Only saving data that was good, %+v", err)
 							}
-							ms.saveMap(userMappings, roleMappings, awsAccounts)
+							if err := ms.saveMap(userMappings, roleMappings, awsAccounts); err != nil {
+								logrus.Errorf("There was an error saving the config maps: %v", err)
+							}
 							if err != nil {
 								logrus.Error(err)
 							}
@@ -149,6 +153,7 @@ func ParseMap(m map[string]string) (userMappings []config.UserMapping, roleMappi
 
 	rawRoleMappings := make([]config.RoleMapping, 0)
 	roleMappings = make([]config.RoleMapping, 0)
+	roleKeys := make(map[string]struct{})
 	if roleData, ok := m["mapRoles"]; ok {
 		if !isSkippable(roleData) {
 			roleJSON, err := utilyaml.ToJSON([]byte(roleData))
@@ -165,6 +170,11 @@ func ParseMap(m map[string]string) (userMappings []config.UserMapping, roleMappi
 					if err != nil {
 						errs = append(errs, err)
 					} else {
+						key := roleMapping.Key()
+						if _, exists := roleKeys[key]; exists {
+							errs = append(errs, fmt.Errorf("duplicate role mapping %q", key))
+						}
+						roleKeys[key] = struct{}{}
 						roleMappings = append(roleMappings, roleMapping)
 					}
 				}
@@ -228,23 +238,32 @@ func EncodeMap(userMappings []config.UserMapping, roleMappings []config.RoleMapp
 func (ms *MapStore) saveMap(
 	userMappings []config.UserMapping,
 	roleMappings []config.RoleMapping,
-	awsAccounts []string) {
+	awsAccounts []string) error {
+
+	users := make(map[string]config.UserMapping)
+	roles := make(map[string]config.RoleMapping)
+	accounts := make(map[string]interface{})
+
+	for _, user := range userMappings {
+		users[user.Key()] = user
+	}
+	for _, role := range roleMappings {
+		key := role.Key()
+		if _, exists := roles[key]; exists {
+			return fmt.Errorf("duplicate role mapping %q", key)
+		}
+		roles[key] = role
+	}
+	for _, awsAccount := range awsAccounts {
+		accounts[awsAccount] = nil
+	}
 
 	ms.mutex.Lock()
 	defer ms.mutex.Unlock()
-	ms.users = make(map[string]config.UserMapping)
-	ms.roles = make(map[string]config.RoleMapping)
-	ms.awsAccounts = make(map[string]interface{})
-
-	for _, user := range userMappings {
-		ms.users[user.Key()] = user
-	}
-	for _, role := range roleMappings {
-		ms.roles[role.Key()] = role
-	}
-	for _, awsAccount := range awsAccounts {
-		ms.awsAccounts[awsAccount] = nil
-	}
+	ms.users = users
+	ms.roles = roles
+	ms.awsAccounts = accounts
+	return nil
 }
 
 // ErrUserNotFound is the error returned when the user is not found in the config map.
@@ -269,10 +288,12 @@ func (ms *MapStore) UserMapping(arn string) (config.UserMapping, error) {
 func (ms *MapStore) RoleMapping(arn string) (config.RoleMapping, error) {
 	ms.mutex.RLock()
 	defer ms.mutex.RUnlock()
-	for _, role := range ms.roles {
-		if role.Matches(arn) {
-			return role, nil
-		}
+	role, found, err := config.SelectRoleMapping(arn, ms.roles)
+	if err != nil {
+		return config.RoleMapping{}, err
+	}
+	if found {
+		return role, nil
 	}
 	return config.RoleMapping{}, ErrRoleNotFound
 }

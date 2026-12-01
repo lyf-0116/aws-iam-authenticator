@@ -51,11 +51,15 @@ func (m *DynamicFileMapper) Map(identity *token.Identity) (*config.IdentityMappi
 		key = identity.UserID
 	}
 
-	if roleMapping, err := m.RoleMapping(key); err == nil {
+	roleMapping, err := m.RoleMapping(key)
+	if err == nil {
 		if err := m.match(canonicalARN, roleMapping.RoleARN); err != nil {
 			return nil, err
 		}
 		return roleMapping.IdentityMapping(identity), nil
+	}
+	if err != errutil.ErrNotMapped {
+		return nil, err
 	}
 
 	if userMapping, err := m.UserMapping(key); err == nil {

@@ -67,31 +67,50 @@ func NewDynamicFileMapStore(cfg config.Config) (*DynamicFileMapStore, error) {
 func (ms *DynamicFileMapStore) saveMap(
 	userMappings []config.UserMapping,
 	roleMappings []config.RoleMapping,
-	awsAccounts []string) {
+	awsAccounts []string) error {
 
-	ms.mutex.Lock()
-	defer ms.mutex.Unlock()
-	ms.users = make(map[string]config.UserMapping)
-	ms.roles = make(map[string]config.RoleMapping)
-	ms.awsAccounts = make(map[string]interface{})
+	users := make(map[string]config.UserMapping)
+	roles := make(map[string]config.RoleMapping)
+	accounts := make(map[string]interface{})
 
 	for _, user := range userMappings {
 		_, key, _ := arn.Canonicalize(strings.ToLower(user.UserARN))
 		if ms.userIDStrict {
 			key = user.UserId
 		}
-		ms.users[key] = user
+		users[key] = user
 	}
 	for _, role := range roleMappings {
-		_, key, _ := arn.Canonicalize(strings.ToLower(role.RoleARN))
-		if ms.userIDStrict {
-			key = role.UserId
+		key, err := ms.roleMappingKey(role)
+		if err != nil {
+			return err
 		}
-		ms.roles[key] = role
+		if _, exists := roles[key]; exists {
+			return fmt.Errorf("duplicate role mapping %q", key)
+		}
+		roles[key] = role
 	}
 	for _, awsAccount := range awsAccounts {
-		ms.awsAccounts[awsAccount] = nil
+		accounts[awsAccount] = nil
 	}
+
+	ms.mutex.Lock()
+	defer ms.mutex.Unlock()
+	ms.users = users
+	ms.roles = roles
+	ms.awsAccounts = accounts
+	return nil
+}
+
+func (ms *DynamicFileMapStore) roleMappingKey(role config.RoleMapping) (string, error) {
+	if ms.userIDStrict {
+		return role.UserId, nil
+	}
+	if role.RoleARN == "" {
+		return role.Key(), nil
+	}
+	_, key, err := arn.Canonicalize(strings.ToLower(role.RoleARN))
+	return key, err
 }
 
 // UserMapping returns the UserMapping for the given key, or ErrUserNotFound.
@@ -109,11 +128,17 @@ func (ms *DynamicFileMapStore) UserMapping(key string) (config.UserMapping, erro
 func (ms *DynamicFileMapStore) RoleMapping(key string) (config.RoleMapping, error) {
 	ms.mutex.RLock()
 	defer ms.mutex.RUnlock()
-	role, ok := ms.roles[key]
-	if !ok {
-		return config.RoleMapping{}, errutil.ErrNotMapped
+	if role, ok := ms.roles[key]; ok {
+		return role, nil
 	}
-	return role, nil
+	role, found, err := config.SelectRoleMapping(key, ms.roles)
+	if err != nil {
+		return config.RoleMapping{}, err
+	}
+	if found {
+		return role, nil
+	}
+	return config.RoleMapping{}, errutil.ErrNotMapped
 }
 
 // AWSAccount returns true if the given account ID is permitted.
@@ -164,9 +189,10 @@ func (ms *DynamicFileMapStore) CallBackForFileLoad(dynamicContent []byte) error 
 	}
 
 	for _, roleMapping := range dynamicFileData.RoleMappings {
-		key := roleMapping.RoleARN
-		if ms.userIDStrict {
-			key = roleMapping.UserId
+		key, err := ms.roleMappingKey(roleMapping)
+		if err != nil {
+			errs = append(errs, err)
+			continue
 		}
 		if key == "" {
 			errs = append(errs, fmt.Errorf("value for rolearn or userid(if dynamicfileUserIDStrict = true) must be supplied"))
@@ -182,7 +208,10 @@ func (ms *DynamicFileMapStore) CallBackForFileLoad(dynamicContent []byte) error 
 		err = ErrParsingMap{errors: errs}
 		return err
 	}
-	ms.saveMap(userMappings, roleMappings, awsAccounts)
+	if err := ms.saveMap(userMappings, roleMappings, awsAccounts); err != nil {
+		logrus.Warnf("ParseMap: Errors saving dynamic file mappings: %+v", err)
+		return err
+	}
 
 	// when instance or container restarts, the dynamic file is (re)loaded and the latency metric is calculated
 	// regardless if there was a change upstream, and thus can emit an incorrect latency value
@@ -211,6 +240,5 @@ func (ms *DynamicFileMapStore) CallBackForFileDeletion() error {
 	userMappings := make([]config.UserMapping, 0)
 	roleMappings := make([]config.RoleMapping, 0)
 	awsAccounts := make([]string, 0)
-	ms.saveMap(userMappings, roleMappings, awsAccounts)
-	return nil
+	return ms.saveMap(userMappings, roleMappings, awsAccounts)
 }

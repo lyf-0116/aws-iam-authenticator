@@ -47,13 +47,15 @@ func (m *ConfigMapMapper) Map(identity *token.Identity) (*config.IdentityMapping
 	canonicalARN := strings.ToLower(identity.CanonicalARN)
 
 	rm, err := m.RoleMapping(canonicalARN)
-	// TODO: Check for non Role/UserNotFound errors
 	if err == nil {
 		return &config.IdentityMapping{
 			IdentityARN: canonicalARN,
 			Username:    rm.Username,
 			Groups:      rm.Groups,
 		}, nil
+	}
+	if err != ErrRoleNotFound {
+		return nil, err
 	}
 
 	um, err := m.UserMapping(canonicalARN)

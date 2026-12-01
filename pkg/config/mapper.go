@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -12,6 +13,10 @@ import (
 
 	"github.com/sirupsen/logrus"
 )
+
+// ErrAmbiguousRoleMapping is returned when multiple role mappings match an
+// identity with the same specificity.
+var ErrAmbiguousRoleMapping = errors.New("ambiguous role mapping: multiple mappings match with equal specificity")
 
 // SSOArnLike returns a string that can be passed to arnlike.ArnLike to
 // match canonicalized IAM Role ARNs against. Assumes Validate() has been called.
@@ -87,6 +92,43 @@ func (m *RoleMapping) Matches(subject string) bool {
 		}
 	}
 	return ok
+}
+
+// Specificity returns the number of literal characters before the first
+// wildcard in the mapping's match pattern. A larger value means a more
+// specific mapping. Exact RoleARN mappings are entirely literal.
+func (m *RoleMapping) Specificity() int {
+	pattern := m.Key()
+	if m.SSO != nil {
+		if index := strings.IndexByte(pattern, '*'); index >= 0 {
+			return index
+		}
+	}
+	return len(pattern)
+}
+
+// SelectRoleMapping returns the most specific role mapping that matches subject.
+// If multiple mappings match with the same specificity, ErrAmbiguousRoleMapping
+// is returned rather than choosing one non-deterministically.
+func SelectRoleMapping(subject string, roleMappings map[string]RoleMapping) (best RoleMapping, found bool, err error) {
+	bestSpecificity := -1
+	for _, roleMapping := range roleMappings {
+		if !roleMapping.Matches(subject) {
+			continue
+		}
+
+		specificity := roleMapping.Specificity()
+		if specificity > bestSpecificity {
+			best = roleMapping
+			bestSpecificity = specificity
+			found = true
+			continue
+		}
+		if specificity == bestSpecificity {
+			return RoleMapping{}, false, ErrAmbiguousRoleMapping
+		}
+	}
+	return best, found, nil
 }
 
 // Key returns RoleARN or SSOArnLike(), whichever is not empty.

@@ -109,6 +109,59 @@ func TestSSORoleMapping(t *testing.T) {
 	}
 }
 
+func TestSSORoleMappingMostSpecific(t *testing.T) {
+	broad := config.RoleMapping{
+		SSO: &config.SSOARNMatcher{
+			PermissionSetName: "PowerUser",
+			AccountID:         "012345678912",
+		},
+		Username: "power-user",
+	}
+	narrow := config.RoleMapping{
+		SSO: &config.SSOARNMatcher{
+			PermissionSetName: "PowerUser_ReadOnly",
+			AccountID:         "012345678912",
+		},
+		Username: "power-user-read-only",
+	}
+	ms := &MapStore{
+		users: make(map[string]config.UserMapping),
+		roles: map[string]config.RoleMapping{
+			broad.Key():  broad,
+			narrow.Key(): narrow,
+		},
+		awsAccounts: make(map[string]interface{}),
+	}
+
+	role, err := ms.RoleMapping("arn:aws:iam::012345678912:role/awsreservedsso_poweruser_readonly_123123123")
+	if err != nil {
+		t.Fatalf("RoleMapping() returned unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual(role, narrow) {
+		t.Errorf("RoleMapping() = %+v, want %+v", role, narrow)
+	}
+}
+
+func TestDuplicateRoleMappingsRejected(t *testing.T) {
+	role := config.RoleMapping{
+		RoleARN:  "arn:aws:iam::012345678912:role/example",
+		Username: "example",
+	}
+	ms := &MapStore{
+		users:       make(map[string]config.UserMapping),
+		roles:       make(map[string]config.RoleMapping),
+		awsAccounts: make(map[string]interface{}),
+	}
+
+	err := ms.saveMap(nil, []config.RoleMapping{role, role}, nil)
+	if err == nil {
+		t.Fatal("saveMap() accepted duplicate role mappings")
+	}
+	if len(ms.roles) != 0 {
+		t.Errorf("saveMap() modified roles after rejecting duplicate mappings: %+v", ms.roles)
+	}
+}
+
 func TestAWSAccount(t *testing.T) {
 	ms := makeStore()
 	if !ms.AWSAccount("123") {

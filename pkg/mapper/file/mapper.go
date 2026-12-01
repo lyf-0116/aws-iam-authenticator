@@ -43,7 +43,11 @@ func NewFileMapper(cfg config.Config) (*FileMapper, error) {
 			}
 			m.RoleARN = canonicalizedARN
 		}
-		fileMapper.roleMap[m.Key()] = m
+		key := m.Key()
+		if _, exists := fileMapper.roleMap[key]; exists {
+			return nil, fmt.Errorf("duplicate role mapping %q", key)
+		}
+		fileMapper.roleMap[key] = m
 	}
 	for _, m := range cfg.UserMappings {
 		err := m.Validate()
@@ -94,14 +98,12 @@ func (m *FileMapper) Start(_ <-chan struct{}) error {
 // Map resolves an IAM identity to a Kubernetes identity mapping.
 func (m *FileMapper) Map(identity *token.Identity) (*config.IdentityMapping, error) {
 	canonicalARN := strings.ToLower(identity.CanonicalARN)
-	for _, roleMapping := range m.roleMap {
-		if roleMapping.Matches(canonicalARN) {
-			return &config.IdentityMapping{
-				IdentityARN: canonicalARN,
-				Username:    roleMapping.Username,
-				Groups:      roleMapping.Groups,
-			}, nil
-		}
+	roleMapping, found, err := config.SelectRoleMapping(canonicalARN, m.roleMap)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return roleMapping.IdentityMapping(identity), nil
 	}
 	if userMapping, exists := m.userMap[canonicalARN]; exists {
 		return &config.IdentityMapping{
